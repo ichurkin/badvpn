@@ -188,6 +188,11 @@ void connection_handler (BSocksClient* o, int event)
     ASSERT(o->state != STATE_CONNECTING)
     
     if (o->state == STATE_UP && event == BCONNECTION_EVENT_RECVCLOSED) {
+        if (o->half_close) {
+            // not an error: the sending direction is still usable
+            o->handler(o->user, BSOCKSCLIENT_EVENT_RECVCLOSED);
+            return;
+        }
         report_error(o, BSOCKSCLIENT_EVENT_ERROR_CLOSED);
         return;
     }
@@ -592,6 +597,7 @@ int BSocksClient_Init (BSocksClient *o, BAddr server_addr,
     o->num_auth_info = num_auth_info;
     o->dest_addr = dest_addr;
     o->udp = udp;
+    o->half_close = false;
     o->handler = handler;
     o->user = user;
     o->reactor = reactor;
@@ -682,6 +688,24 @@ StreamPassInterface * BSocksClient_GetSendInterface (BSocksClient *o)
     DebugObject_Access(&o->d_obj);
     
     return BConnection_SendAsync_GetIf(&o->con);
+}
+
+void BSocksClient_EnableHalfClose (BSocksClient *o)
+{
+    DebugObject_Access(&o->d_obj);
+    ASSERT(o->state != STATE_UP)
+    ASSERT(!o->udp)
+    
+    o->half_close = true;
+}
+
+int BSocksClient_ShutdownSend (BSocksClient *o)
+{
+    ASSERT(o->state == STATE_UP)
+    ASSERT(!o->udp)
+    DebugObject_Access(&o->d_obj);
+    
+    return BConnection_SendAsync_Shutdown(&o->con);
 }
 
 StreamRecvInterface * BSocksClient_GetRecvInterface (BSocksClient *o)

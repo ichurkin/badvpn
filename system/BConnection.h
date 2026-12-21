@@ -391,6 +391,18 @@ void BConnection_SendAsync_Init (BConnection *o);
 void BConnection_SendAsync_Free (BConnection *o);
 
 /**
+ * Shuts down the sending direction of the connection (TCP half-close: a FIN is sent
+ * to the peer), while keeping the receiving direction fully usable.
+ * The send interface must be initialized and must not be busy (no send in progress).
+ * After a successful shutdown, no further sending must be attempted on the send interface.
+ * This only makes sense for connections backed by a socket.
+ * 
+ * @param o the object
+ * @return 1 on success, 0 on failure
+ */
+int BConnection_SendAsync_Shutdown (BConnection *o) WARN_UNUSED;
+
+/**
  * Returns the send interface.
  * The send interface must be initialized.
  * 

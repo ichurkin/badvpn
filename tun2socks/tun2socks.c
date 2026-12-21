@@ -208,6 +208,7 @@ struct {
     char *tundev;
 #endif
     int socks5_udp;
+    int tcp_half_close;
 } options;
 
 // TCP client
@@ -232,6 +233,10 @@ struct tcp_client {
     int socks_recv_buf_sent;
     int socks_recv_waiting;
     int socks_recv_tcp_pending;
+    int client_fin;      // client sent FIN (half-close, only with --tcp-half-close)
+    int socks_tx_shut;   // we shut down the sending direction to SOCKS
+    int socks_fin;       // SOCKS server closed its sending direction
+    int client_tx_shut;  // we sent FIN to the client (tcp_shutdown)
 };
 
 // IP address of netif
@@ -349,6 +354,10 @@ static void client_socks_recv_initiate (struct tcp_client *client);
 static void client_socks_recv_handler_done (struct tcp_client *client, int data_len);
 static int client_socks_recv_send_out (struct tcp_client *client);
 static err_t client_sent_func (void *arg, struct tcp_pcb *tpcb, u16_t len);
+static void client_handle_client_fin (struct tcp_client *client);
+static void client_handle_socks_fin (struct tcp_client *client);
+static int client_socks_try_shutdown (struct tcp_client *client);
+static int client_check_both_finished (struct tcp_client *client);
 static void udp_send_packet_to_device (void *unused, BAddr local_addr, BAddr remote_addr, const uint8_t *data, int data_len);
 
 #ifdef __ANDROID__
@@ -801,6 +810,7 @@ void print_help (const char *name)
         "        [--udpgw-transparent-dns]\n"
 #endif
         "        [--socks5-udp]\n"
+        "        [--tcp-half-close]\n"
         "Address format is a.b.c.d:port (IPv4) or [addr]:port (IPv6).\n",
         name
     );
@@ -819,6 +829,7 @@ int parse_arguments (int argc, char *argv[])
 
     options.help = 0;
     options.version = 0;
+    options.tcp_half_close = 0;
     options.logger = LOGGER_STDOUT;
     #ifndef BADVPN_USE_WINAPI
     options.logger_syslog_facility = "daemon";
@@ -1080,6 +1091,9 @@ int parse_arguments (int argc, char *argv[])
 #endif
         else if (!strcmp(arg, "--socks5-udp")) {
             options.socks5_udp = 1;
+        }
+        else if (!strcmp(arg, "--tcp-half-close")) {
+            options.tcp_half_close = 1;
         }
         else {
             fprintf(stderr, "unknown option: %s\n", arg);
@@ -1716,6 +1730,11 @@ err_t listener_accept_func (void *arg, struct tcp_pcb *newpcb, err_t err)
         goto fail1;
     }
 
+    // enable half-close reporting from the SOCKS client if requested
+    if (options.tcp_half_close) {
+        BSocksClient_EnableHalfClose(&client->socks_client);
+    }
+
     // init aborted and dead_aborted
     client->aborted = 0;
     DEAD_INIT(client->dead_aborted);
@@ -1749,6 +1768,12 @@ err_t listener_accept_func (void *arg, struct tcp_pcb *newpcb, err_t err)
     // set SOCKS not up, not closed
     client->socks_up = 0;
     client->socks_closed = 0;
+
+    // half-close state
+    client->client_fin = 0;
+    client->socks_tx_shut = 0;
+    client->socks_fin = 0;
+    client->client_tx_shut = 0;
 
     client_log(client, BLOG_INFO, "accepted");
 
@@ -1941,7 +1966,12 @@ err_t client_recv_func (void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t e
 
     if (!p) {
         client_log(client, BLOG_INFO, "client closed");
-        client_free_client(client);
+        if (options.tcp_half_close) {
+            // the client only closed its sending direction; it may still want to receive
+            client_handle_client_fin(client);
+        } else {
+            client_free_client(client);
+        }
     } else {
     ASSERT(p->tot_len > 0)
 
@@ -2013,6 +2043,12 @@ void client_socks_handler (struct tcp_client *client, int event)
             if (client->buf_used > 0) {
                 client_send_to_socks(client);
             }
+            // otherwise, if the client already sent FIN, propagate it to SOCKS
+            else if (options.tcp_half_close && client->client_fin) {
+                if (!client_socks_try_shutdown(client)) {
+                    break;
+                }
+            }
 
             // start receiving data if client is still up
             if (!client->client_closed) {
@@ -2026,6 +2062,13 @@ void client_socks_handler (struct tcp_client *client, int event)
             client_log(client, BLOG_INFO, "SOCKS closed");
 
             client_free_socks(client);
+        } break;
+
+        case BSOCKSCLIENT_EVENT_RECVCLOSED: {
+            ASSERT(options.tcp_half_close)
+            ASSERT(client->socks_up)
+
+            client_handle_socks_fin(client);
         } break;
     }
 }
@@ -2067,6 +2110,100 @@ void client_socks_send_handler_done (struct tcp_client *client, int data_len)
 
         client_free_socks(client);
     }
+    else if (options.tcp_half_close) {
+        // everything buffered was sent; if the client already sent FIN, propagate it to SOCKS
+        client_socks_try_shutdown(client);
+    }
+}
+
+void client_handle_client_fin (struct tcp_client *client)
+{
+    ASSERT(options.tcp_half_close)
+    ASSERT(!client->client_closed)
+    ASSERT(!client->socks_closed) // the recv callback is removed when SOCKS is closed
+    ASSERT(!client->client_fin)
+
+    // remember that the client will not send any more data; the pcb is kept open
+    // so that we can still send data from SOCKS to the client
+    client->client_fin = 1;
+
+    // if SOCKS is not up yet, or there is still buffered data, this will happen later
+    client_socks_try_shutdown(client);
+}
+
+int client_socks_try_shutdown (struct tcp_client *client)
+{
+    ASSERT(options.tcp_half_close)
+    ASSERT(!client->socks_closed)
+
+    // return value 0 means client_free_socks() was called (the client may be gone),
+    // 1 means everything is still in place
+
+    // the send interface is idle exactly when SOCKS is up and nothing is buffered
+    if (!client->client_fin || client->socks_tx_shut || !client->socks_up || client->buf_used > 0) {
+        return 1;
+    }
+
+    client_log(client, BLOG_INFO, "client finished sending, shutting down SOCKS send side");
+
+    if (!BSocksClient_ShutdownSend(&client->socks_client)) {
+        client_log(client, BLOG_ERROR, "failed to shut down SOCKS send side");
+
+        client_free_socks(client);
+        return 0;
+    }
+
+    client->socks_tx_shut = 1;
+
+    return client_check_both_finished(client);
+}
+
+void client_handle_socks_fin (struct tcp_client *client)
+{
+    ASSERT(options.tcp_half_close)
+    ASSERT(!client->socks_closed)
+    ASSERT(client->socks_up)
+    ASSERT(!client->socks_fin)
+    // a receive is only started when nothing is left to be queued to the client
+    ASSERT(client->socks_recv_buf_used == -1)
+
+    client_log(client, BLOG_INFO, "SOCKS closed its send side");
+
+    client->socks_fin = 1;
+
+    if (!client->client_closed) {
+        // everything received from SOCKS is already queued in lwIP, so the FIN will
+        // be sent after it. The pcb stays open for receiving from the client.
+        err_t err = tcp_shutdown(client->pcb, 0, 1);
+        if (err != ERR_OK) {
+            client_log(client, BLOG_INFO, "tcp_shutdown failed (%d)", (int)err);
+
+            client_abort_client(client);
+            return;
+        }
+
+        client->client_tx_shut = 1;
+    }
+
+    client_check_both_finished(client);
+}
+
+int client_check_both_finished (struct tcp_client *client)
+{
+    ASSERT(options.tcp_half_close)
+    ASSERT(!client->socks_closed)
+
+    // return value as in client_socks_try_shutdown
+
+    if (client->client_fin && client->socks_tx_shut && client->socks_fin) {
+        client_log(client, BLOG_INFO, "both directions closed");
+
+        // frees SOCKS, then the client once all data queued to it has been sent
+        client_free_socks(client);
+        return 0;
+    }
+
+    return 1;
 }
 
 void client_socks_recv_initiate (struct tcp_client *client)

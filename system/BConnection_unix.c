@@ -937,6 +937,20 @@ void BConnection_SendAsync_Free (BConnection *o)
     o->send.state = SEND_STATE_NOT_INITED;
 }
 
+int BConnection_SendAsync_Shutdown (BConnection *o)
+{
+    DebugObject_Access(&o->d_obj);
+    DebugError_AssertNoError(&o->d_err);
+    ASSERT(o->send.state == SEND_STATE_READY)
+    
+    if (shutdown(o->fd, SHUT_WR) < 0) {
+        BLog(BLOG_ERROR, "shutdown failed");
+        return 0;
+    }
+    
+    return 1;
+}
+
 StreamPassInterface * BConnection_SendAsync_GetIf (BConnection *o)
 {
     DebugObject_Access(&o->d_obj);
