@@ -36,6 +36,7 @@
 #include <protocol/udpgw_proto.h>
 #include <protocol/packetproto.h>
 #include <system/BDatagram.h>
+#include <socksclient/BSocksClient.h>
 #include <flow/PacketBuffer.h>
 #include <flow/SinglePacketBuffer.h>
 #include <flow/BufferWriter.h>
@@ -111,6 +112,8 @@ typedef struct {
     const uint8_t *first_data;
     int first_data_len;
     int is_dns;
+    int have_socks; // UDP ASSOCIATE control connection (not used for dnsgw)
+    BSocksClient socks_client;
     BDatagram udp_dgram;
     BufferWriter udp_send_writer;
     PacketBuffer udp_send_buffer;

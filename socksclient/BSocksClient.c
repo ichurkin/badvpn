@@ -92,6 +92,14 @@ void free_control_io (BSocksClient *o)
     BConnection_RecvAsync_Free(&o->con);
 }
 
+static void udp_control_recv_done (BSocksClient *o, int data_len)
+{
+    DebugObject_Access(&o->d_obj);
+
+    // the server should send nothing; discard and keep waiting for EOF
+    StreamRecvInterface_Receiver_Recv(BConnection_RecvAsync_GetIf(&o->con), &o->udp_control_byte, 1);
+}
+
 void init_up_io (BSocksClient *o)
 {
     // init receiving
@@ -421,6 +429,14 @@ void recv_handler_done (BSocksClient *o, int data_len)
             
             // set state
             o->state = STATE_UP;
+
+            // In UDP mode nothing else reads the control connection, so read it
+            // here to notice when the server closes the association.
+            if (o->udp) {
+                StreamRecvInterface *recv_if = BConnection_RecvAsync_GetIf(&o->con);
+                StreamRecvInterface_Receiver_Init(recv_if, (StreamRecvInterface_handler_done)udp_control_recv_done, o);
+                StreamRecvInterface_Receiver_Recv(recv_if, &o->udp_control_byte, 1);
+            }
             
             // call handler
             o->handler(o->user, BSOCKSCLIENT_EVENT_UP);

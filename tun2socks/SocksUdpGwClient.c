@@ -50,7 +50,12 @@ static void udpgw_handler_received (SocksUdpGwClient *o, BAddr local_addr, BAddr
 #endif
 
 #ifdef __ANDROID__
+// packets held per connection while the association is being set up
+#define SOCKS_UDP_QUEUE_PACKETS 8
+
 static void dgram_handler (SocksUdpGwClient_connection *o, int event);
+static void associate_handler (SocksUdpGwClient_connection *o, int event);
+static int socks_udp_mtu (SocksUdpGwClient *client);
 static void dgram_handler_received (SocksUdpGwClient_connection *o, uint8_t *data, int data_len);
 static int conaddr_comparator (void *unused, SocksUdpGwClient_conaddr *v1, SocksUdpGwClient_conaddr *v2);
 static SocksUdpGwClient_connection * find_connection (SocksUdpGwClient *o, SocksUdpGwClient_conaddr conaddr, int is_dns);
@@ -69,6 +74,73 @@ static void dgram_handler (SocksUdpGwClient_connection *o, int event)
     DebugObject_Access(&client->d_obj);
 
     BLog(BLOG_INFO, "UDP error");
+
+    // BDatagram must be freed after an error; the next packet makes a new one
+    connection_free(o);
+}
+
+static int socks_udp_mtu (SocksUdpGwClient *client)
+{
+    // payload plus the largest SOCKS5 UDP header
+    return client->udp_mtu + sizeof(struct socks_udp_header) + sizeof(struct udpgw_addr_ipv6);
+}
+
+static void associate_handler (SocksUdpGwClient_connection *o, int event)
+{
+    SocksUdpGwClient *client = o->client;
+    DebugObject_Access(&client->d_obj);
+
+    switch (event) {
+        case BSOCKSCLIENT_EVENT_CONNECTED: {
+            // bind the UDP socket to the IP of the control connection and tell
+            // the server that address, as RFC 1928 asks
+            BAddr addr;
+            if (!BSocksClient_GetLocalAddr(&o->socks_client, &addr) ||
+                (addr.type != BADDR_TYPE_IPV4 && addr.type != BADDR_TYPE_IPV6)) {
+                BLog(BLOG_ERROR, "failed to get TCP local address");
+                goto fail;
+            }
+            BAddr_SetPort(&addr, 0);
+            if (!BDatagram_Bind(&o->udp_dgram, addr) || !BDatagram_GetLocalAddr(&o->udp_dgram, &addr)) {
+                BLog(BLOG_ERROR, "failed to bind UDP socket");
+                goto fail;
+            }
+            BSocksClient_SetDestAddr(&o->socks_client, addr);
+        } break;
+
+        case BSOCKSCLIENT_EVENT_UP: {
+            BAddr relay = BSocksClient_GetBindAddr(&o->socks_client);
+
+            // 0.0.0.0 / :: means "same host as the SOCKS server"
+            static const uint8_t zero[16] = {0};
+            if ((relay.type == BADDR_TYPE_IPV4 && relay.ipv4.ip == 0) ||
+                (relay.type == BADDR_TYPE_IPV6 && !memcmp(relay.ipv6.ip, zero, sizeof(zero)))) {
+                uint16_t port = BAddr_GetPort(&relay);
+                relay = client->socks_server_addr;
+                BAddr_SetPort(&relay, port);
+            }
+            if (relay.type != client->socks_server_addr.type) {
+                BLog(BLOG_ERROR, "UDP relay address family mismatch");
+                goto fail;
+            }
+
+            // this releases the packets queued while associating
+            BIPAddr local_ip;
+            BIPAddr_InitInvalid(&local_ip);
+            BDatagram_SetSendAddrs(&o->udp_dgram, relay, local_ip);
+        } break;
+
+        default: {
+            // rejected, or closed by the server (e.g. idle timeout)
+            BLog(BLOG_INFO, "UDP ASSOCIATE closed");
+            goto fail;
+        }
+    }
+
+    return;
+
+fail:
+    connection_free(o);
 }
 
 static void dgram_handler_received (SocksUdpGwClient_connection *o, uint8_t *data, int data_len)
@@ -263,6 +335,7 @@ static SocksUdpGwClient_connection *connection_init (SocksUdpGwClient *client, S
     o->first_data = data;
     o->first_data_len = data_len;
     o->is_dns = is_dns;
+    o->have_socks = 0;
 
     // init first job
     BPending_Init(&o->first_job, BReactor_PendingGroup(client->reactor), (BPending_handler)connection_first_job_handler, o);
@@ -279,38 +352,44 @@ static SocksUdpGwClient_connection *connection_init (SocksUdpGwClient *client, S
         goto fail1;
     }
 
-    // set UDP dgram send address
-    BIPAddr ipaddr;
-    memset(&ipaddr, 0, sizeof(ipaddr));
-
+    // dnsgw is plain UDP to a fixed address; everything else waits for UDP ASSOCIATE
     if (o->is_dns) {
-        ipaddr.type = client->dnsgw.type;
+        BIPAddr ipaddr;
+        BIPAddr_InitInvalid(&ipaddr);
         BDatagram_SetSendAddrs(&o->udp_dgram, client->dnsgw, ipaddr);
-    } else {
-        ipaddr.type = client->socks_server_addr.type;
-        BDatagram_SetSendAddrs(&o->udp_dgram, client->socks_server_addr, ipaddr);
     }
 
     // init UDP dgram interfaces
-    BDatagram_SendAsync_Init(&o->udp_dgram, client->udp_mtu);
-    BDatagram_RecvAsync_Init(&o->udp_dgram, client->udp_mtu);
+    BDatagram_SendAsync_Init(&o->udp_dgram, socks_udp_mtu(client));
+    BDatagram_RecvAsync_Init(&o->udp_dgram, socks_udp_mtu(client));
 
     // init UDP writer
-    BufferWriter_Init(&o->udp_send_writer, client->udp_mtu, BReactor_PendingGroup(client->reactor));
+    BufferWriter_Init(&o->udp_send_writer, socks_udp_mtu(client), BReactor_PendingGroup(client->reactor));
 
     // init UDP buffer
-    if (!PacketBuffer_Init(&o->udp_send_buffer, BufferWriter_GetOutput(&o->udp_send_writer), BDatagram_SendAsync_GetIf(&o->udp_dgram), CONNECTION_UDP_BUFFER_SIZE, BReactor_PendingGroup(client->reactor))) {
+    if (!PacketBuffer_Init(&o->udp_send_buffer, BufferWriter_GetOutput(&o->udp_send_writer), BDatagram_SendAsync_GetIf(&o->udp_dgram), SOCKS_UDP_QUEUE_PACKETS, BReactor_PendingGroup(client->reactor))) {
         BLog(BLOG_ERROR, "PacketBuffer_Init failed");
         goto fail2;
     }
 
     // init UDP recv interface
-    PacketPassInterface_Init(&o->udp_recv_if, client->udp_mtu, (PacketPassInterface_handler_send)dgram_handler_received, o, BReactor_PendingGroup(client->reactor));
+    PacketPassInterface_Init(&o->udp_recv_if, socks_udp_mtu(client), (PacketPassInterface_handler_send)dgram_handler_received, o, BReactor_PendingGroup(client->reactor));
 
     // init UDP recv buffer
     if (!SinglePacketBuffer_Init(&o->udp_recv_buffer, BDatagram_RecvAsync_GetIf(&o->udp_dgram), &o->udp_recv_if, BReactor_PendingGroup(client->reactor))) {
         BLog(BLOG_ERROR, "SinglePacketBuffer_Init failed");
         goto fail3;
+    }
+
+    // open the UDP association
+    if (!o->is_dns) {
+        if (!BSocksClient_Init(&o->socks_client, client->socks_server_addr, client->auth_info, client->num_auth_info,
+            client->socks_server_addr /* replaced on CONNECTED */, /*udp=*/true,
+            (BSocksClient_handler)associate_handler, o, client->reactor)) {
+            BLog(BLOG_ERROR, "BSocksClient_Init failed");
+            goto fail4;
+        }
+        o->have_socks = 1;
     }
 
     // insert to connections tree by conaddr
@@ -325,6 +404,8 @@ static SocksUdpGwClient_connection *connection_init (SocksUdpGwClient *client, S
     // succeed to init
     return o;
 
+fail4:
+    SinglePacketBuffer_Free(&o->udp_recv_buffer);
 fail3:
     PacketPassInterface_Free(&o->udp_recv_if);
     PacketBuffer_Free(&o->udp_send_buffer);
@@ -356,6 +437,14 @@ static void connection_free (SocksUdpGwClient_connection *o)
 
     // remove from connections tree by conaddr
     BAVL_Remove(&client->connections_tree, &o->connections_tree_node);
+
+    // close the association
+    if (o->have_socks) {
+        BSocksClient_Free(&o->socks_client);
+    }
+
+    // the first packet may still be pending
+    BPending_Free(&o->first_job);
 
     // free UDP receive buffer
     SinglePacketBuffer_Free(&o->udp_recv_buffer);

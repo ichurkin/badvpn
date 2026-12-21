@@ -99,6 +99,7 @@ typedef struct {
     BConnector connector;
     BConnection con;
     BPending continue_job;
+    uint8_t udp_control_byte;
     union {
         struct {
             PacketPassInterface *send_if;
